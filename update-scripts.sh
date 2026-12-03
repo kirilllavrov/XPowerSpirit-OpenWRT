@@ -10,7 +10,8 @@
 #      читать свой прежний inode, поэтому замена самой себя безопасна.
 #   5. Приводит settings.json к эталону: разделы routing, geo, dns, balancer,
 #      policy, health и update заменяются значениями из settings.default.json,
-#      настройки владельца (subscription, hwid, tproxy, log, mode, network) целы.
+#      настройки владельца (subscription, hwid, tproxy, log, mode, network) и
+#      расписание update.cron целы.
 #
 # Флаги:
 #   --check     — показать установленный и доступный sha256, ничего не менять
@@ -271,12 +272,22 @@ merge_settings() {
     [ -f "$def_file" ] || return 0
     [ -f "$SETTINGS_JSON" ] || return 0
     tmp="${SETTINGS_JSON}.new"
+    # Исключение внутри раздела update: расписание (update.cron) — настройка
+    # владельца, README и sync_cron предлагают менять его именно в settings.json.
+    # Без исключения каждое обновление скриптов (cron и hotplug) возвращало эталонное
+    # расписание. Ключи, которых на устройстве нет, по-прежнему доливаются из эталона.
     if ! jq --slurpfile def "$def_file" --arg sections "$MANAGED_SECTIONS" '
-        ($def[0] // {}) as $d
-        | ($d * .) as $merged
+        . as $dev
+        | ($def[0] // {}) as $d
+        | ($d * $dev) as $merged
         | $merged + (reduce ($sections | split(" ") | map(select(. != "")))[] as $k
             ({}; if ($d[$k] | type) == "object" or ($d[$k] | type) == "array"
                  then .[$k] = $d[$k] else . end))
+        | if ((($dev.update // {}) | type) == "object")
+             and ((($dev.update // {}).cron | type) == "object")
+             and ((.update | type) == "object")
+          then .update.cron = (((($d.update // {}).cron) // {}) * $dev.update.cron)
+          else . end
     ' "$SETTINGS_JSON" >"$tmp" 2>>"$LOG"; then
         rm -f "$tmp"
         return 1

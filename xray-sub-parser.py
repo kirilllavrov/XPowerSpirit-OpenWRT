@@ -466,7 +466,9 @@ def parse_subscription(raw_data: str, remarks_filter: str = '',
             warn(f"      - {profile.get('remarks', '')}")
         if fallback_all:
             warn("  [!] fallback_all: берём все профили вместо отказа")
-            return parse_subscription(raw_data, '', False)
+            # Профиль стриминга передаётся дальше: иначе переименование основного
+            # профиля у провайдера молча убирало и отдельный пул стриминга
+            return parse_subscription(raw_data, '', False, remarks_streaming)
 
     result = {"hole": hole, "outbounds": dedup_outbounds(nodes),
               "node_addresses": node_addresses(profiles)}

@@ -321,20 +321,65 @@ update_xray_binary() {
         return 1
     fi
 
-    echo "$remote_sha" >"$sha_file"
-    unzip -q "$zip_dest" -d "$TMP_DIR"
+    # -o: после прерванного прогона в $TMP_DIR мог остаться прежний xray, и unzip
+    # без него спрашивал бы подтверждение (в cron stdin пуст — распаковка падает)
+    rm -f "$TMP_DIR/xray"
+    unzip -q -o "$zip_dest" -d "$TMP_DIR"
     if [ ! -f "$TMP_DIR/xray" ]; then
         echo "[!] Не удалось распаковать Xray" >>"$LOG"
         return 1
     fi
+    chmod 755 "$TMP_DIR/xray"
 
-    # Останавливаем Xray перед обновлением
+    # Проверяем новый бинарь ДО остановки службы: он должен запускаться на этом
+    # процессоре и принимать текущий config.json. Иначе Xray остановлен, а новый
+    # не стартует — роутер остаётся без прокси. sha256 при отказе не записываем,
+    # поэтому следующий прогон попробует снова.
+    if ! "$TMP_DIR/xray" version >/dev/null 2>&1; then
+        echo "[X] Новый бинарь Xray $latest не запускается — обновление пропущено" >>"$LOG"
+        return 1
+    fi
+    if [ -f "$CONFIG_JSON" ] &&
+        ! XRAY_LOCATION_ASSET="$GEO_DIR" "$TMP_DIR/xray" run -test -config "$CONFIG_JSON" >>"$LOG" 2>&1; then
+        echo "[X] Xray $latest отвергает текущий config.json — обновление пропущено" >>"$LOG"
+        return 1
+    fi
+
+    # Копия прежнего бинаря — в tmpfs: на /overlay под вторую копию места обычно нет.
+    # Нужна на случай, если запись нового оборвётся (например, кончилось место).
+    local old_kb free_kb
+    old_kb=$(($(wc -c </usr/bin/xray 2>/dev/null || echo 0) / 1024 + 1024))
+    free_kb=$(df /tmp | awk 'NR==2 {print $4}')
+    rm -f "$TMP_DIR/xray.old"
+    if [ -x /usr/bin/xray ] && [ "${free_kb:-0}" -gt "$old_kb" ]; then
+        cp -p /usr/bin/xray "$TMP_DIR/xray.old" 2>/dev/null || rm -f "$TMP_DIR/xray.old"
+    fi
+    [ -f "$TMP_DIR/xray.old" ] ||
+        echo "[!] Нет места в /tmp для копии прежнего Xray — откат при сбое записи невозможен" >>"$LOG"
+
+    # Останавливаем Xray перед обновлением. Флаг нужен ниже: если подписка не
+    # соберётся, службу всё равно надо запустить снова — с прежним config.json
     /etc/init.d/xray stop 2>/dev/null
-    cp "$TMP_DIR/xray" /usr/bin/xray
-    chmod 755 /usr/bin/xray
-    echo "[+] Xray обновлён до $latest" >>"$LOG"
-    return 0
+    XRAY_STOPPED_FOR_UPDATE=1
+    if cp "$TMP_DIR/xray" /usr/bin/xray && chmod 755 /usr/bin/xray &&
+        /usr/bin/xray version >/dev/null 2>&1; then
+        echo "$remote_sha" >"$sha_file"
+        rm -f "$TMP_DIR/xray.old"
+        echo "[+] Xray обновлён до $latest" >>"$LOG"
+        return 0
+    fi
+
+    echo "[X] Не удалось записать новый бинарь Xray" >>"$LOG"
+    if [ -f "$TMP_DIR/xray.old" ] && cp "$TMP_DIR/xray.old" /usr/bin/xray &&
+        chmod 755 /usr/bin/xray; then
+        echo "[+] Прежний бинарь Xray восстановлен" >>"$LOG"
+    else
+        echo "[X] Прежний бинарь Xray восстановить не удалось" >>"$LOG"
+    fi
+    return 1
 }
+
+XRAY_STOPPED_FOR_UPDATE=0
 
 if [ "$MODE" = "full" ]; then
     update_xray_binary
@@ -450,7 +495,10 @@ generate_config() {
     model=$(settings_get ".device_model" 2>/dev/null || echo "")
     os=$(settings_get ".device_os" 2>/dev/null || echo "")
 
-    if ! curl -fsS -L \
+    # Таймауты обязательны: без --max-time зависший на середине ответ держал бы
+    # блокировку xray-update.lock бесконечно, и все следующие прогоны cron
+    # завершались бы с «Другой экземпляр уже запущен» до перезагрузки
+    if ! curl -fsS -L --connect-timeout 15 --max-time 60 \
         -H "User-Agent: $SUB_USER_AGENT" \
         -H "x-hwid: $HWID" \
         ${ver:+-H "X-Ver-Os: $ver"} \
@@ -537,7 +585,19 @@ generate_config() {
 # config.json и запущенный Xray остаются рабочими, но код возврата должен быть
 # ненулевым, иначе cron и hotplug не отличат успех от отказа подписки.
 if ! generate_config; then
-    echo "[X] Конфиг не обновлён — прежний $CONFIG_JSON сохранён, Xray продолжает работу" >>"$LOG"
+    echo "[X] Конфиг не обновлён — прежний $CONFIG_JSON сохранён" >>"$LOG"
+    # Xray мог быть остановлен ради замены бинаря. Без запуска роутер оставался
+    # без прокси до следующего удачного обновления (до 2 часов по cron), хотя
+    # прежний config.json рабочий
+    if [ "$XRAY_STOPPED_FOR_UPDATE" = 1 ]; then
+        if /etc/init.d/xray start >>"$LOG" 2>&1; then
+            echo "[+] Xray запущен с прежним config.json" >>"$LOG"
+        else
+            echo "[X] Не удалось запустить Xray с прежним config.json" >>"$LOG"
+        fi
+    else
+        echo "→ Xray продолжает работу с прежним config.json" >>"$LOG"
+    fi
     rm -rf "$TMP_DIR"
     exit 1
 fi
