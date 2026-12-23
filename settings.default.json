@@ -6,7 +6,7 @@
   },
   "subscription": {
     "url": "",
-    "user_agent": "XPower/1.2",
+    "user_agent": "XPower/1.3",
     "remarks_filter": "Router",
     "fallback_all": true,
     "remarks_streaming": "Франция,Германия,Латвия,Швеция,Польша,Израиль"
