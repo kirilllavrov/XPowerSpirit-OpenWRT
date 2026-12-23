@@ -845,8 +845,8 @@ for outbound in proxies:
     settings = outbound.get("settings") or {}
     servers = settings.get("vnext") or settings.get("servers") or []
     server = servers[0] if servers and isinstance(servers[0], dict) else {}
-    address = server.get("address", "?")
-    port = server.get("port", "?")
+    address = settings.get("address") or server.get("address", "?")
+    port = settings.get("port") or server.get("port", "?")
     stream = outbound.get("streamSettings") or {}
     transport = stream.get("method") or stream.get("network") or "?"
     print(f"  [{outbound.get('tag', '?')}] {protocol} {address}:{port} "

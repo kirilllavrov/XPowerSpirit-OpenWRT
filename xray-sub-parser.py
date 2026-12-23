@@ -157,8 +157,43 @@ def normalize_reality(reality: dict) -> None:
         reality["password"] = legacy
 
 
+def flatten_outbound_settings(settings: dict) -> dict:
+    """
+    Xray 26.12.22+ удалил вложенные settings outbound'ов:
+    VLESS/VMess settings.vnext и Trojan/Shadowsocks settings.servers
+    мигрировали в плоские поля (address, port, id/password, ...).
+    """
+    if not isinstance(settings, dict):
+        return settings
+
+    if isinstance(settings.get("vnext"), list) and settings["vnext"]:
+        first = settings["vnext"][0] or {}
+        users = first.get("users") or [{}]
+        user = users[0] if isinstance(users[0], dict) else {}
+        flat = {"address": first.get("address", ""), "port": first.get("port", 443)}
+        for key, value in user.items():
+            if value not in (None, ""):
+                flat[key] = value
+        for key, value in settings.items():
+            if key not in ("vnext", "servers"):
+                flat.setdefault(key, value)
+        return flat
+
+    if isinstance(settings.get("servers"), list) and settings["servers"]:
+        first = settings["servers"][0] or {}
+        flat = dict(first)
+        for key, value in settings.items():
+            if key not in ("vnext", "servers"):
+                flat.setdefault(key, value)
+        return flat
+
+    return settings
+
+
 def normalize_outbound(ob: dict) -> None:
-    """Нормализует транспорт и REALITY на месте. sockopt и mux добавляет генератор."""
+    """Нормализует settings, транспорт и REALITY на месте. sockopt и multiplex добавляет генератор."""
+    if isinstance(ob.get("settings"), dict):
+        ob["settings"] = flatten_outbound_settings(ob["settings"])
     stream = ob.get("streamSettings")
     if isinstance(stream, dict):
         normalize_stream(stream)
@@ -173,14 +208,12 @@ def normalize_outbound(ob: dict) -> None:
 def is_hole(ob: dict) -> bool:
     """
     hole — сигнал провайдера «серверов нет» (кончилась подписка). Встречается и в
-    vnext[0].address, и в settings.address для freedom-outbound.
+    старом vnext[0].address, и в плоском settings.address.
     """
     settings = ob.get("settings")
     if not isinstance(settings, dict):
         return False
-    vnext = settings.get("vnext")
-    if isinstance(vnext, list) and vnext and isinstance(vnext[0], dict):
-        return vnext[0].get("address") == "hole"
+    settings = flatten_outbound_settings(settings)
     return settings.get("address") == "hole"
 
 
@@ -189,17 +222,17 @@ def is_placeholder(ob: dict) -> bool:
     settings = ob.get("settings")
     if not isinstance(settings, dict):
         return False
-    vnext = settings.get("vnext")
-    if not isinstance(vnext, list) or not vnext or not isinstance(vnext[0], dict):
+    settings = flatten_outbound_settings(settings)
+    if not settings.get("address") and "address" not in settings:
         return False
-    node = vnext[0]
+    node = settings
     if node.get("address") in PLACEHOLDER_ADDRESSES:
         return True
     if str(node.get("port", "")) == str(PLACEHOLDER_PORT):
         return True
-    users = node.get("users")
-    if isinstance(users, list) and users and isinstance(users[0], dict):
-        return users[0].get("id") == NULL_UUID
+    user_id = node.get("id") or node.get("uuid")
+    if user_id == NULL_UUID:
+        return True
     return False
 
 
@@ -211,10 +244,7 @@ def is_usable_node(ob: dict) -> bool:
     settings = ob.get("settings")
     if not isinstance(settings, dict):
         return True  # не vnext-подобный протокол — не наше дело
-    vnext = settings.get("vnext")
-    if not isinstance(vnext, list) or not vnext:
-        return True
-    node = vnext[0] if isinstance(vnext[0], dict) else {}
+    node = flatten_outbound_settings(settings)
     if not str(node.get("address") or "").strip():
         return False
     try:
@@ -223,11 +253,7 @@ def is_usable_node(ob: dict) -> bool:
         return False
     if not 1 <= port <= 65535:
         return False
-    users = node.get("users")
-    if not isinstance(users, list) or not users or not isinstance(users[0], dict):
-        return False
-    user = users[0]
-    return bool(user.get("id") or user.get("password"))
+    return bool(node.get("id") or node.get("password"))
 
 
 # -----------------------------
@@ -261,8 +287,11 @@ def node_addresses(profiles: list) -> list:
             if not isinstance(settings, dict):
                 continue
             targets = list(settings.get("vnext") or [])
-            # Shadowsocks/Trojan задают сервер в servers[].address
+            # Shadowsocks/Trojan (старый формат) задают сервер в servers[].address,
+            # новый плоский формат — прямо в settings.address
             targets += list(settings.get("servers") or [])
+            if settings.get("address"):
+                targets.append(settings)
             for target in targets:
                 if not isinstance(target, dict):
                     continue
@@ -391,7 +420,7 @@ def collect_profile(profile: dict, seen_tags: set) -> tuple[list, bool]:
         if str(ob.get("protocol") or "") in SERVICE_PROTOCOLS:
             continue
         if is_placeholder(ob):
-            addr = ((ob.get("settings") or {}).get("vnext") or [{}])[0].get("address", "")
+            addr = flatten_outbound_settings(ob.get("settings") or {}).get("address", "")
             warn(f"  → Пропускаем заглушку: {addr}")
             continue
         if not is_usable_node(ob):

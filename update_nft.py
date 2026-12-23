@@ -407,8 +407,11 @@ def server_ips() -> list:
         if not isinstance(settings, dict):
             continue
         targets = list(settings.get("vnext") or [])
-        # Shadowsocks/ Trojan задают сервер в servers[].address
+        # Shadowsocks/Trojan (старый формат) задают сервер в servers[].address,
+        # новый плоский формат — прямо в settings.address
         targets += list(settings.get("servers") or [])
+        if settings.get("address"):
+            targets.append(settings)
         for target in targets:
             if not isinstance(target, dict):
                 continue

@@ -196,7 +196,7 @@ fi
 
 # 9. Доступность сервера
 printf "\n[9] Доступность сервера:\n"
-SERVER=$(jq -r '[.outbounds[]?.settings.vnext[]?.address] | first // empty' "$CFG" 2>/dev/null)
+SERVER=$(jq -r '[.outbounds[]?.settings.address, .outbounds[]?.settings.vnext[]?.address, .outbounds[]?.settings.servers[]?.address] | map(select(. != null and . != "")) | first // empty' "$CFG" 2>/dev/null)
 if [ -n "$SERVER" ]; then
     printf "  Проверка %s... " "$SERVER"
     curl -sI -m 3 "https://$SERVER" >/dev/null 2>&1 && _ok "Доступен (HTTPS)" || \
