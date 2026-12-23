@@ -36,6 +36,11 @@ NETWORK_TO_METHOD = {
     "httpupgrade": "httpupgrade",
     "xhttp": "xhttp",
     "splithttp": "xhttp",
+    # Старый HTTP/QUIC транспорт удалён в Xray 26.12.22+ — заменяется XHTTP stream-one
+    "http": "xhttp",
+    "h2": "xhttp",
+    "http2": "xhttp",
+    "quic": "xhttp",
     "mkcp": "mkcp",
     "kcp": "mkcp",
     "hysteria": "hysteria",
@@ -118,7 +123,8 @@ def normalize_stream(stream: dict) -> None:
     """
     network = stream.pop("network", None)
     if network is not None:
-        mapped = NETWORK_TO_METHOD.get(str(network))
+        network_name = str(network).lower()
+        mapped = NETWORK_TO_METHOD.get(network_name)
         method = stream.get("method")
         if method:
             if mapped and mapped != method:
@@ -130,6 +136,8 @@ def normalize_stream(stream: dict) -> None:
             stream["network"] = network
             warn(f"  [!] Транспорт network={network!r} не имеет документированного имени "
                  f"в method — оставлен как есть")
+        if mapped == "xhttp" and network_name in ("http", "h2", "http2", "quic"):
+            normalize_legacy_xhttp(stream)
 
     method = stream.get("method")
     if not method or method not in TRANSPORT_SETTINGS:
@@ -143,6 +151,63 @@ def normalize_stream(stream: dict) -> None:
         stream.pop(src)
     else:
         stream[dst] = stream.pop(src)
+
+
+def normalize_legacy_xhttp(stream: dict) -> None:
+    """Старый HTTP/QUIC транспорт -> XHTTP stream-one с переносом path/host."""
+    old_http = stream.pop("httpSettings", None)
+    stream.pop("quicSettings", None)
+    xhttp = stream.get("xhttpSettings")
+    if not isinstance(xhttp, dict):
+        xhttp = {}
+        stream["xhttpSettings"] = xhttp
+    if isinstance(old_http, dict):
+        if old_http.get("path") and not xhttp.get("path"):
+            xhttp["path"] = old_http["path"]
+        old_host = old_http.get("host")
+        if isinstance(old_host, list):
+            old_host = old_host[0] if old_host else None
+        if old_host and not xhttp.get("host"):
+            xhttp["host"] = str(old_host)
+    xhttp.setdefault("mode", "stream-one")
+
+
+def normalize_stream_extra(stream: dict) -> None:
+    """
+    Убирает/переводит удалённые и устаревшие поля streamSettings:
+      - tlsSettings.allowInsecure удалён в Xray 26.12.22;
+      - wsSettings.headers.Host -> wsSettings.host;
+      - xhttpSettings.host массив -> строка.
+    """
+    tls = stream.get("tlsSettings")
+    if isinstance(tls, dict):
+        tls.pop("allowInsecure", None)
+
+    for key in ("wsSettings", "httpupgradeSettings"):
+        ws = stream.get(key)
+        if not isinstance(ws, dict):
+            continue
+        headers = ws.get("headers")
+        if isinstance(headers, dict):
+            for hkey in list(headers):
+                if hkey.lower() == "host":
+                    host = headers.pop(hkey)
+                    if host and not ws.get("host"):
+                        ws["host"] = str(host)
+            if not headers:
+                ws.pop("headers", None)
+
+    xhttp = stream.get("xhttpSettings")
+    if isinstance(xhttp, dict) and isinstance(xhttp.get("host"), list):
+        hosts = xhttp["host"]
+        xhttp["host"] = str(hosts[0]) if hosts else ""
+
+    # Подписка могла прислать сразу method/network: http/h2/quic (без отдельного network)
+    net_key = "method" if "method" in stream else "network"
+    net = stream.get(net_key)
+    if isinstance(net, str) and net.lower() in ("http", "h2", "http2", "quic"):
+        stream[net_key] = "xhttp"
+        normalize_legacy_xhttp(stream)
 
 
 def normalize_reality(reality: dict) -> None:
@@ -197,6 +262,7 @@ def normalize_outbound(ob: dict) -> None:
     stream = ob.get("streamSettings")
     if isinstance(stream, dict):
         normalize_stream(stream)
+        normalize_stream_extra(stream)
         reality = stream.get("realitySettings")
         if isinstance(reality, dict):
             normalize_reality(reality)

@@ -684,9 +684,20 @@ def build_direct_outbound(cfg: dict) -> dict:
 
 
 def build_block_outbound() -> dict:
-    # response.type http — вернуть 403 вместо глухого закрытия, чтобы браузер
-    # сразу показал ошибку, а не висел в таймауте
-    return {"protocol": "blackhole", "tag": BLOCK_TAG, "settings": {"response": {"type": "http"}}}
+    # blackhole удалён/устарел: freedom + firewall block с HTTP-ответом,
+    # чтобы браузер сразу показал ошибку, а не висел в таймауте
+    return {
+        "protocol": "freedom",
+        "tag": BLOCK_TAG,
+        "settings": {
+            "firewall": [
+                {
+                    "action": "block",
+                    "reply": {"type": "http"},
+                }
+            ]
+        },
+    }
 
 
 def build_dns_outbound() -> dict:
@@ -915,6 +926,61 @@ def flatten_outbound_settings(settings) -> dict:
     return settings
 
 
+def sanitize_stream_settings(stream: dict) -> None:
+    """
+    Убирает/переводит удалённые и устаревшие поля streamSettings:
+      - tlsSettings.allowInsecure удалён в Xray 26.12.22;
+      - wsSettings/httpupgradeSettings.headers.Host -> independent host;
+      - xhttpSettings.host массив -> строка;
+      - транспорт http/h2/quic -> xhttp stream-one.
+    """
+    if not isinstance(stream, dict):
+        return
+
+    tls = stream.get("tlsSettings")
+    if isinstance(tls, dict):
+        tls.pop("allowInsecure", None)
+
+    for key in ("wsSettings", "httpupgradeSettings"):
+        ws = stream.get(key)
+        if not isinstance(ws, dict):
+            continue
+        headers = ws.get("headers")
+        if isinstance(headers, dict):
+            for hkey in list(headers):
+                if hkey.lower() == "host":
+                    host = headers.pop(hkey)
+                    if host and not ws.get("host"):
+                        ws["host"] = str(host)
+            if not headers:
+                ws.pop("headers", None)
+
+    xhttp = stream.get("xhttpSettings")
+    if isinstance(xhttp, dict) and isinstance(xhttp.get("host"), list):
+        hosts = xhttp["host"]
+        xhttp["host"] = str(hosts[0]) if hosts else ""
+
+    net_key = "method" if "method" in stream else "network"
+    net = stream.get(net_key)
+    if isinstance(net, str) and net.lower() in ("http", "h2", "http2", "quic"):
+        stream[net_key] = "xhttp"
+        old_http = stream.pop("httpSettings", None)
+        stream.pop("quicSettings", None)
+        xhttp = stream.get("xhttpSettings")
+        if not isinstance(xhttp, dict):
+            xhttp = {}
+            stream["xhttpSettings"] = xhttp
+        if isinstance(old_http, dict):
+            if old_http.get("path") and not xhttp.get("path"):
+                xhttp["path"] = old_http["path"]
+            old_host = old_http.get("host")
+            if isinstance(old_host, list):
+                old_host = old_host[0] if old_host else None
+            if old_host and not xhttp.get("host"):
+                xhttp["host"] = str(old_host)
+        xhttp.setdefault("mode", "stream-one")
+
+
 def normalize_outbound(ob: dict, mark: int, keepalive: int) -> dict:
     """
     Добавляет политику устройства: sockopt с меткой Xray и keepalive прокси
@@ -922,6 +988,7 @@ def normalize_outbound(ob: dict, mark: int, keepalive: int) -> dict:
     Транспорт и REALITY к этому моменту уже нормализованы парсером подписки.
     """
     stream = ob.setdefault("streamSettings", {})
+    sanitize_stream_settings(stream)
     sockopt = stream.setdefault("sockopt", {})
     sockopt["mark"] = mark
     sockopt["tcpKeepAliveInterval"] = keepalive
